@@ -9,28 +9,45 @@ import (
 	"net/http"
 	"os"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/storage"
+	cloudtrace "github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/trace"
 	"github.com/googleapis/gax-go/v2"
+	"go.opentelemetry.io/contrib/detectors/gcp"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2"
-	"golang.org/x/sync/errgroup"
+	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+
+	"github.com/google/uuid"
 )
+
+/*
+
+Sample command to run from a GCE VM:
+
+go run . --client-protocol grpc --bucket thrivikramks_fio_test_us_west4 --read-folder-prefix "experiment.0/"
+
+*/
 
 var (
 	maxConnsPerHost     = 0
 	maxIdleConnsPerHost = 100
+	serviceName         = "gcs-client-test"
+
+	mountID = getRunMountId()
 
 	// MiB means 1024 KiB.
 	MiB = int64(1024 * 1024)
-
-	numOfWorkers = flag.Int("worker", 128, "Number of concurrent worker to read")
-
-	runTime = flag.Duration("run-time", 5*time.Minute, "Actual workload runtime")
-
-	warmUpTime = flag.Duration("warm-up-time", 2*time.Minute, "Ramp up time")
 
 	grpcConnPoolSize = flag.Int("grpc-conn-pool-size", 1, "grpc connection pool size")
 
@@ -43,8 +60,10 @@ var (
 	clientProtocol = flag.String("client-protocol", "http", "Network protocol.")
 
 	// Object name = objectNamePrefix + {thread_id} + objectNameSuffix
-	objectNamePrefix = flag.String("obj-prefix", "1GB/experiment.", "Object prefix")
-	objectNameSuffix = flag.String("obj-suffix", ".0", "Object suffix")
+	objectNamePrefix       = flag.String("obj-prefix", "1GB/experiment.", "Object prefix")
+	objectNameSuffix       = flag.String("obj-suffix", ".0", "Object suffix")
+	readFolderNamePrefix   = flag.String("read-folder-prefix", "", "Read folder prefix")
+	disableOtelGRPCHandler = flag.Bool("disable-otel-grpc-handler", false, "Disable otel grpc handler")
 )
 
 // CreateHTTPClient create http storage client.
@@ -79,40 +98,25 @@ func CreateHTTPClient(ctx context.Context) (client *storage.Client, err error) {
 	return storage.NewClient(ctx, option.WithHTTPClient(httpClient))
 }
 
-func rampUp(warmupCtx context.Context, cancelFn context.CancelFunc, bucketHandle *storage.BucketHandle) {
-	idx := 0
-	var eG errgroup.Group
-	for {
-		select {
-		case <-warmupCtx.Done():
-			cancelFn()
-			return
-		default:
-			if idx == *numOfWorkers {
-				eG.Wait()
-				return
-			}
-			time.Sleep(1 * time.Second)
-			eG.Go(func() error {
-				_, err := ReadObject(warmupCtx, idx, bucketHandle)
-				if err != nil {
-					err = fmt.Errorf("while reading object %v: %w", *objectNamePrefix+strconv.Itoa(idx)+*objectNameSuffix, err)
-					return err
-				}
-				return err
-			})
-			idx++
-		}
-	}
-}
-
 // CreateGrpcClient creates grpc client.
 func CreateGrpcClient(ctx context.Context) (client *storage.Client, err error) {
 	tokenSource, err := GetTokenSource(ctx, "")
 	if err != nil {
 		return nil, err
 	}
-	return storage.NewGRPCClient(ctx, option.WithGRPCConnectionPool(*grpcConnPoolSize), option.WithTokenSource(tokenSource), storage.WithDisabledClientMetrics())
+
+	var clientOptions []option.ClientOption
+	clientOptions = append(clientOptions,
+		option.WithGRPCConnectionPool(*grpcConnPoolSize),
+		option.WithTokenSource(tokenSource),
+		storage.WithDisabledClientMetrics(),
+	)
+
+	if !*disableOtelGRPCHandler {
+		clientOptions = append(clientOptions, option.WithGRPCDialOption(grpc.WithStatsHandler(otelgrpc.NewClientHandler())))
+	}
+
+	return storage.NewGRPCClient(ctx, clientOptions...)
 }
 
 // ReadObject creates reader object corresponding to workerID with the help of bucketHandle.
@@ -140,6 +144,92 @@ func ReadObject(ctx context.Context, workerID int, bucketHandle *storage.BucketH
 	}
 }
 
+func ListObjects(ctx context.Context, bucketHandle *storage.BucketHandle) (err error) {
+	itr := bucketHandle.Objects(ctx, &storage.Query{
+		Prefix: *readFolderNamePrefix,
+	})
+	for {
+		objAttrs, err := itr.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("while listing objects: %v", err)
+		}
+		fmt.Println(objAttrs.Name)
+	}
+
+	return nil
+}
+
+func getResource(ctx context.Context, mountID string) (*resource.Resource, error) {
+	fmt.Printf("Logging the mount ID: %v\n", mountID)
+	return resource.New(ctx,
+		resource.WithDetectors(gcp.NewDetector()),
+		resource.WithAttributes(
+			semconv.ServiceName(serviceName),
+			semconv.ServiceInstanceID(mountID),
+		),
+	)
+}
+
+func getRunMountId() string {
+	uuid := uuid.New()
+	return uuid.String()
+}
+
+func newGCPCloudTraceExporter(ctx context.Context, mountID string) (*sdktrace.TracerProvider, ShutdownFn, error) {
+	var traceOptions []cloudtrace.Option
+
+	exporter, err := cloudtrace.New(traceOptions...)
+
+	if err != nil {
+		return nil, nil, err
+	}
+	res, err := getResource(ctx, mountID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSpanProcessor(sdktrace.NewBatchSpanProcessor(exporter)),
+		sdktrace.WithResource(res), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+
+	return tp, tp.Shutdown, nil
+}
+
+func newTraceProvider(ctx context.Context, mountID string) (trace.TracerProvider, ShutdownFn, error) {
+	return newGCPCloudTraceExporter(ctx, mountID)
+}
+
+type ShutdownFn func(ctx context.Context) error
+
+// SetupTracing bootstraps the OpenTelemetry tracing pipeline.
+func SetupTracing(ctx context.Context) ShutdownFn {
+	tp, shutdown, err := newTraceProvider(ctx, mountID)
+
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+
+	if err != nil {
+		fmt.Printf("error occurred while setting up tracing: %v", err)
+		return nil
+	}
+	otel.SetTracerProvider(tp)
+	return shutdown
+}
+
+func ReadDirTracer(ctx context.Context, bucketHandle *storage.BucketHandle) (err error) {
+	tracer := otel.Tracer("test_gcsfuse")
+	ctx, span := tracer.Start(ctx, "ReadDirMimic")
+	defer span.End()
+	err = ListObjects(ctx, bucketHandle)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	return
+}
+
 func main() {
 	flag.Parse()
 	fmt.Printf("Workload start time: %s\n", time.Now().String())
@@ -155,6 +245,7 @@ func main() {
 		protocol = "grpc"
 		client, err = CreateGrpcClient(ctx)
 	}
+	fmt.Printf("Client Protocol is %v\n", protocol)
 
 	if err != nil {
 		fmt.Printf("while creating the client: %v", err)
@@ -171,47 +262,11 @@ func main() {
 	// assumes bucket already exist
 	bucketHandle := client.Bucket(*bucketName)
 
-	var totalBytesRead atomic.Int64
-
-	warmupCtx, cancelFn := context.WithDeadline(ctx, time.Now().Add(*warmUpTime))
-	//fmt.Println("Ramp-up starts")
-
-	rampUp(warmupCtx, cancelFn, bucketHandle)
-
-	//fmt.Println("Ramp-up complete. Starting run on actual traffic.")
-	startTime := time.Now()
-	var eG errgroup.Group
-
-	actualRunCtx, cancelFn := context.WithDeadline(ctx, startTime.Add(*runTime))
-	defer cancelFn()
-
-	// Run the actual workload
-	for i := 0; i < *numOfWorkers; i++ {
-		idx := i
-		eG.Go(func() error {
-			//fmt.Printf("Worker %d started\n", idx)
-			for {
-				select {
-				case <-actualRunCtx.Done():
-					return nil
-				default:
-					bytesRead, _ := ReadObject(actualRunCtx, idx, bucketHandle)
-					totalBytesRead.Add(bytesRead)
-				}
-			}
-		})
-	}
-
-	err = eG.Wait()
-	totalDuration := time.Since(startTime)
-
-	if err == nil && err != context.DeadlineExceeded {
-		fmt.Printf("Protocol: %s, Bandwidth: %d MiB/s\n", protocol, totalBytesRead.Load()/(int64(totalDuration.Seconds())*MiB))
-		fmt.Printf("Workload end time: %s\n\n", time.Now().String())
-		os.Exit(0)
-	} else {
-		fmt.Fprintf(os.Stderr, "Error while running benchmark: %v", err)
-		fmt.Printf("Workload end time: %s\n\n", time.Now().String())
-		os.Exit(1)
-	}
+	// Run the trace ListObjects workload
+	newCtx := context.Background()
+	traceShutdownFn := SetupTracing(newCtx)
+	defer func() {
+		traceShutdownFn(newCtx)
+	}()
+	ReadDirTracer(newCtx, bucketHandle)
 }
